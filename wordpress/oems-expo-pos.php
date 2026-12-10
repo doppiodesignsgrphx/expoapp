@@ -10,7 +10,8 @@
  *   POST /pos/orders/{id}/text   Staff text the customer their link again.
  *   GET  /register/{id}?key=     The customer's phone reads what their order needs.
  *   POST /register/{id}?key=     The customer sends the attendee details.
- *   POST /transfers              Staff move a ticket to another person.
+ *   GET  /transfers/fields       The form fields a transfer asks the new holder for.
+ *   POST /transfers              Staff move a ticket to another person, and email both people and the admins.
  *   GET  /orders?event_id=       Staff list an event's ticket orders.
  *   GET  /orders/{id}            Staff read one order: tickets, attendees, notes.
  *   POST /orders/{id}/note       Staff add a note to an order.
@@ -90,6 +91,11 @@ function oems_pos_register_routes() {
 	register_rest_route( OEMS_POS_NAMESPACE, "/orders/$id/cancel", array(
 		'methods'             => 'POST',
 		'callback'            => 'oems_pos_orders_cancel',
+		'permission_callback' => 'oems_pos_staff_only',
+	) );
+	register_rest_route( OEMS_POS_NAMESPACE, '/transfers/fields', array(
+		'methods'             => 'GET',
+		'callback'            => 'oems_pos_transfer_fields',
 		'permission_callback' => 'oems_pos_staff_only',
 	) );
 	register_rest_route( OEMS_POS_NAMESPACE, '/transfers', array(
@@ -567,13 +573,74 @@ function oems_pos_register_save( WP_REST_Request $request ) {
 /**
  * Body:
  *   registration_id  the registration (ticket) to move
- *   to               { first_name, last_name, email, phone }  the new holder
+ *   to               { first_name, last_name, email, phone, fields }  the new holder.
+ *                    fields is { key: value } for the other registration form
+ *                    fields (agency, mailing address and so on), as listed by
+ *                    GET /transfers/fields.
  *   send_text        true to text the new holder
  *
  * The registration keeps its ticket and its order. The person on it changes,
  * any check-in is cleared, and the badge code is replaced so the old badge
- * stops working.
+ * stops working. Every other form field is replaced with the new holder's
+ * answer, or cleared when none was given, so none of the previous holder's
+ * details stay on the registration.
  */
+
+/** The registration form fields a transfer collects, beyond name, email and phone. */
+function oems_pos_extra_fields() {
+	if ( ! function_exists( 'wpem_get_registration_form_fields' ) ) {
+		return array();
+	}
+	$skip = array( 'attendee_name', 'attendee_last_name', 'attendee_email', 'attendee_phone', 'create_matchmaking' );
+	$out  = array();
+	foreach ( (array) wpem_get_registration_form_fields() as $key => $field ) {
+		$key   = (string) $key;
+		$type  = (string) ( $field['type'] ?? 'text' );
+		$rules = (array) ( $field['rules'] ?? array() );
+		if ( in_array( $key, $skip, true ) || 'file' === $type || in_array( 'from_name', $rules, true ) || in_array( 'from_email', $rules, true ) ) {
+			continue;
+		}
+		if ( isset( $field['add_to_form'] ) && ! $field['add_to_form'] ) {
+			continue;
+		}
+		$options = array();
+		foreach ( (array) ( $field['options'] ?? array() ) as $value => $label ) {
+			if ( is_scalar( $label ) ) {
+				$options[] = array( 'value' => (string) $value, 'label' => (string) $label );
+			}
+		}
+		$out[ $key ] = array(
+			'key'      => $key,
+			'label'    => wp_strip_all_tags( (string) ( $field['label'] ?? $key ) ),
+			'type'     => $type,
+			'required' => ! empty( $field['required'] ),
+			'options'  => $options,
+		);
+	}
+	return $out;
+}
+
+/** GET /transfers/fields  What the app should ask the new holder for. */
+function oems_pos_transfer_fields() {
+	return rest_ensure_response( array( 'fields' => array_values( oems_pos_extra_fields() ) ) );
+}
+
+/** One submitted field value, cleaned for its type. */
+function oems_pos_field_value( $value, $type ) {
+	if ( is_array( $value ) ) {
+		return array_values( array_filter( array_map( 'oems_pos_text', array_filter( $value, 'is_scalar' ) ), 'strlen' ) );
+	}
+	if ( ! is_scalar( $value ) ) {
+		return '';
+	}
+	if ( 'checkbox' === $type ) {
+		return in_array( $value, array( true, 1, '1', 'yes', 'Yes' ), true ) ? '1' : '';
+	}
+	if ( 'textarea' === $type ) {
+		return sanitize_textarea_field( wp_unslash( (string) $value ) );
+	}
+	return oems_pos_text( $value );
+}
 function oems_pos_transfer( WP_REST_Request $request ) {
 	$body = (array) $request->get_json_params();
 	$id   = (int) ( $body['registration_id'] ?? 0 );
@@ -588,11 +655,23 @@ function oems_pos_transfer( WP_REST_Request $request ) {
 
 	$from = trim( get_post_meta( $id, '_attendee_name', true ) . ' ' . get_post_meta( $id, '_attendee_last_name', true ) );
 	$from_email = (string) get_post_meta( $id, '_attendee_email', true );
+	$from_meta  = oems_pos_registration_email_meta( $id ); // The previous holder's details, before they are replaced.
 
 	update_post_meta( $id, '_attendee_name', $to['first_name'] );
 	update_post_meta( $id, '_attendee_last_name', $to['last_name'] );
 	update_post_meta( $id, '_attendee_email', $to['email'] );
 	update_post_meta( $id, '_attendee_phone', $to['phone'] );
+
+	// The other form fields: the new holder's answer, or nothing. Never the previous holder's.
+	$given = is_array( $body['to']['fields'] ?? null ) ? $body['to']['fields'] : array();
+	foreach ( oems_pos_extra_fields() as $key => $field ) {
+		$value = oems_pos_field_value( $given[ $key ] ?? '', $field['type'] );
+		if ( '' === $value || array() === $value ) {
+			delete_post_meta( $id, '_' . $key );
+		} else {
+			update_post_meta( $id, '_' . $key, $value );
+		}
+	}
 	wp_update_post( array( 'ID' => $id, 'post_title' => trim( $to['first_name'] . ' ' . $to['last_name'] ) ) );
 
 	// The new holder has not checked in.
@@ -617,6 +696,9 @@ function oems_pos_transfer( WP_REST_Request $request ) {
 		'user_id'          => $staff->ID,
 	) );
 
+	// Emails: previous holder, new holder, admin. Only ever sent from here.
+	$emails = oems_pos_transfer_emails( $id, $from, $from_email, $from_meta, $to, $staff );
+
 	$texted = false;
 	if ( ! empty( $body['send_text'] ) && '' !== $to['phone'] ) {
 		$event  = get_the_title( wp_get_post_parent_id( $id ) );
@@ -630,7 +712,187 @@ function oems_pos_transfer( WP_REST_Request $request ) {
 		'to'              => trim( $to['first_name'] . ' ' . $to['last_name'] ),
 		'badge_code'      => $code,
 		'text_sent'       => $texted,
+		'emails'          => $emails,
 	) );
+}
+
+/* ---------------------------------------------------------------------------
+ * Transfer emails
+ *
+ * Sent only by oems_pos_transfer() above, so nothing else on the site can
+ * trigger them. Three emails per transfer:
+ *   1. Previous holder: WP Event Manager's cancelled-registration email.
+ *   2. New holder: WP Event Manager's registration email.
+ *   3. Admin: confirmation of who moved the ticket, from whom, to whom.
+ * 1 and 2 go through WP Event Manager's own email handler, with the subject
+ * and content set in its settings (or on the event, when the event has custom
+ * content switched on), and its shortcodes such as [from_name].
+ * The registration's status is never changed to send them.
+ * If the Registrations add-on's email functions are missing (add-on off, or
+ * renamed in an update), 1 and 2 fall back to a plain branded email so the
+ * transfer still notifies both people.
+ * Admin recipients: change with the oems_expo_transfer_admin_emails filter.
+ * The badge code is never put in an email.
+ * ------------------------------------------------------------------------- */
+
+function oems_pos_transfer_admin_emails() {
+	return (array) apply_filters( 'oems_expo_transfer_admin_emails', array( 'ncexpo@dhhs.nc.gov', 'janee.johnson@dhhs.nc.gov' ) );
+}
+
+/** One branded HTML email. $rows is label => value. Returns true when WordPress accepted it. */
+function oems_pos_mail( $to, $subject, $heading, $intro, array $rows, $outro = '' ) {
+	$table = '';
+	foreach ( $rows as $label => $value ) {
+		if ( '' === (string) $value ) {
+			continue;
+		}
+		$table .= '<tr><td width="38%" valign="top" style="padding:7px 12px 7px 0;color:#6b7686;border-top:1px solid #e6eaf0;">' . esc_html( $label ) . '</td>'
+			. '<td valign="top" style="padding:7px 0;font-weight:600;border-top:1px solid #e6eaf0;">' . esc_html( $value ) . '</td></tr>';
+	}
+	$html = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f3f5f8;"><tr><td align="center" style="padding:24px 12px;">'
+		. '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;font-family:Inter,Arial,Helvetica,sans-serif;color:#1f2933;">'
+		. '<tr><td style="background:#1c4177;padding:26px 32px;border-bottom:6px solid #fcd515;">'
+		. '<p style="margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#fcd515;">NC EMS Expo</p>'
+		. '<h1 style="margin:0;font-size:22px;line-height:1.3;color:#ffffff;">' . esc_html( $heading ) . '</h1></td></tr>'
+		. '<tr><td style="padding:26px 32px;font-size:15px;line-height:1.6;">'
+		. '<p style="margin:0 0 16px;">' . esc_html( $intro ) . '</p>'
+		. '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:15px;line-height:1.5;">' . $table . '</table>'
+		. ( '' !== $outro ? '<p style="margin:18px 0 0;">' . esc_html( $outro ) . '</p>' : '' )
+		. '<p style="margin:18px 0 0;font-size:13px;color:#6b7686;">Questions? Contact ncexpo@dhhs.nc.gov.</p>'
+		. '</td></tr></table></td></tr></table>';
+
+	return (bool) wp_mail( $to, $subject, $html, array( 'Content-Type: text/html; charset=UTF-8' ) );
+}
+
+/** A registration's form field values, keyed the way the plugin's email shortcodes expect. */
+function oems_pos_registration_email_meta( $id ) {
+	if ( ! function_exists( 'wpem_get_registration_form_fields' ) ) {
+		return array();
+	}
+	$meta = array();
+	foreach ( array_keys( (array) wpem_get_registration_form_fields() ) as $key ) {
+		$value = get_post_meta( $id, '_' . ltrim( $key, '_' ), true );
+		if ( '' !== $value && array() !== $value ) {
+			$meta[ $key ] = $value;
+		}
+	}
+	return $meta;
+}
+
+/**
+ * Send one of WP Event Manager's attendee emails for a registration.
+ * $kind is 'cancelled' or 'registered'.
+ * Returns true or false for sent or not, or null when the plugin's email
+ * functions are not available and the caller should fall back.
+ */
+function oems_pos_wpem_mail( $kind, $id, $event_id, $email, $name, array $meta ) {
+	$cancelled = 'cancelled' === $kind;
+	$subject   = $cancelled ? 'wpem_get_attendee_registration_cancelled_email_subject' : 'wpem_get_attendee_registration_email_subject';
+	$content   = $cancelled ? 'wpem_get_attendee_registration_cancelled_email_content' : 'wpem_get_attendee_registration_email_content';
+
+	if ( ! function_exists( 'wpem_email' ) || ! function_exists( 'wpem_registration_email_add_shortcodes' )
+		|| ! function_exists( $subject ) || ! function_exists( $content ) ) {
+		return null;
+	}
+
+	$data = array(
+		'registration_id' => $id,
+		'event_id'        => $event_id,
+		'user_id'         => get_current_user_id(),
+		'attendee_name'   => $name,
+		'attendee_email'  => $email,
+		'meta'            => $meta,
+	);
+
+	$saved = $GLOBALS['shortcode_tags'];
+	try {
+		remove_all_shortcodes();
+		wpem_registration_email_add_shortcodes( $data );
+
+		// Same choice the plugin makes: the event's own content when it is switched on, else the site default.
+		$flag   = $cancelled ? 'enable_custom_registration_cancelled_notification' : 'enable_custom_registration_notification';
+		$key    = $cancelled ? 'registration_cancelled_email_content' : 'registration_signup_email_content';
+		$custom = get_post_meta( $event_id, $flag, true ) ? (string) get_post_meta( $event_id, $key, true ) : '';
+		$body   = do_shortcode( '' !== trim( $custom ) ? $custom : $content() );
+		$title  = do_shortcode( $subject() );
+
+		$options = array();
+		if ( function_exists( 'wpem_get_organizer_registration_email_notification' ) ) {
+			$organizer = (array) wpem_get_organizer_registration_email_notification( $event_id, get_post( $event_id ) );
+			if ( ! empty( $organizer['organizer_email'] ) && is_email( $organizer['organizer_email'] ) ) {
+				$options['reply_to'] = $organizer['organizer_email'];
+			}
+		}
+
+		$sent = (bool) wpem_email()->send_registration_email( $email, $title, $body, $data, $options );
+	} catch ( Throwable $e ) {
+		$sent = null;
+	} finally {
+		$GLOBALS['shortcode_tags'] = $saved;
+	}
+	return $sent;
+}
+
+/** Send the three transfer emails. Returns which ones were accepted for sending. */
+function oems_pos_transfer_emails( $id, $from, $from_email, array $from_meta, array $to, $staff ) {
+	$event_id = (int) wp_get_post_parent_id( $id );
+	$event     = wp_strip_all_tags( get_the_title( wp_get_post_parent_id( $id ) ) );
+	$ticket_id = get_post_meta( $id, '_ticket_id', true );
+	$ticket_id = is_array( $ticket_id ) ? (int) reset( $ticket_id ) : (int) $ticket_id;
+	$ticket    = $ticket_id ? wp_strip_all_tags( get_the_title( $ticket_id ) ) : '';
+	$order_id  = (string) get_post_meta( $id, '_order_id', true );
+	$to_name   = trim( $to['first_name'] . ' ' . $to['last_name'] );
+	$sent      = array( 'previous_holder' => false, 'new_holder' => false, 'admin' => false );
+
+	// 1. Previous holder. Skipped when there is no address, or it is the same person.
+	if ( is_email( $from_email ) && strtolower( $from_email ) !== strtolower( $to['email'] ) ) {
+		$via = oems_pos_wpem_mail( 'cancelled', $id, $event_id, $from_email, $from, $from_meta );
+		$sent['previous_holder'] = null !== $via ? $via : oems_pos_mail(
+			$from_email,
+			sprintf( 'Your registration for %s has been cancelled', $event ),
+			'Your registration has been cancelled',
+			sprintf( 'Hello %s, your ticket for %s has been transferred to another attendee, so your registration is cancelled. Your previous badge and ticket no longer work.', $from, $event ),
+			array( 'Event' => $event, 'Ticket' => $ticket ),
+			'If you did not expect this, contact the registration team.'
+		);
+	}
+
+	// 2. New holder.
+	$via = oems_pos_wpem_mail( 'registered', $id, $event_id, $to['email'], $to_name, oems_pos_registration_email_meta( $id ) );
+	if ( $via ) {
+		update_post_meta( $id, '_registration_email_sent', 1 );
+	}
+	$sent['new_holder'] = null !== $via ? $via : oems_pos_mail(
+		$to['email'],
+		sprintf( 'You are registered for %s', $event ),
+		'You are registered',
+		sprintf( 'Hello %s, a ticket for %s has been transferred to you and your registration is confirmed.', $to['first_name'], $event ),
+		array( 'Name' => $to_name, 'Event' => $event, 'Ticket' => $ticket ),
+		'Bring a photo ID to registration to pick up your badge.'
+	);
+
+	// 3. Admin confirmation.
+	$admins = array_filter( oems_pos_transfer_admin_emails(), 'is_email' );
+	if ( $admins ) {
+		$sent['admin'] = oems_pos_mail(
+			$admins,
+			sprintf( 'Ticket transfer: %s to %s', $from, $to_name ),
+			'Ticket transfer confirmation',
+			'A ticket was transferred in the Expo app.',
+			array(
+				'From'         => trim( $from . ' (' . $from_email . ')' ),
+				'To'           => $to_name . ' (' . $to['email'] . ')',
+				'Event'        => $event,
+				'Ticket'       => $ticket,
+				'Order'        => $order_id ? '#' . $order_id : '',
+				'Registration' => '#' . $id,
+				'Staff member' => $staff->display_name . ' (' . $staff->user_login . ')',
+				'When'         => wp_date( 'M j, Y g:i a' ),
+			)
+		);
+	}
+
+	return $sent;
 }
 
 /* ---------------------------------------------------------------------------
