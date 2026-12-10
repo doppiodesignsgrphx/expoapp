@@ -1102,3 +1102,79 @@ function oems_pos_orders_cancel( WP_REST_Request $request ) {
 	$order->update_status( 'cancelled', trim( 'Cancelled at the registration desk in the Expo app. ' . $reason ) );
 	return rest_ensure_response( oems_pos_order_detail( wc_get_order( $order->get_id() ) ) );
 }
+
+/* ---------------------------------------------------------------------------
+ * Registration emails: fill custom field shortcodes the plugin leaves empty
+ *
+ * The Registrations add-on looks up each form field for its emails by the
+ * plain key (attendee_agency), but saves the value with a leading underscore
+ * (_attendee_agency). So shortcodes such as [attendee_agency] print nothing.
+ * This runs right after the add-on sets up its email shortcodes and, for any
+ * field it left empty, registers the shortcode again with the saved value.
+ * [meta_data] is rebuilt to include those values too.
+ * Applies to every registration email the add-on sends, not only transfers.
+ * Fields the add-on already filled are left alone.
+ * ------------------------------------------------------------------------- */
+
+add_action( 'wpem_registration_email_add_shortcodes', 'oems_pos_fill_email_shortcodes', 20 );
+
+function oems_pos_fill_email_shortcodes( $data ) {
+	$id = (int) ( $data['registration_id'] ?? 0 );
+	if ( ! $id || 'event_registration' !== get_post_type( $id ) || ! function_exists( 'wpem_get_registration_form_fields' ) ) {
+		return;
+	}
+
+	$given  = is_array( $data['meta'] ?? null ) ? $data['meta'] : array();
+	$lines  = array();
+	$filled = false;
+
+	foreach ( (array) wpem_get_registration_form_fields() as $key => $field ) {
+		$rules = (array) ( $field['rules'] ?? array() );
+		if ( in_array( 'from_name', $rules, true ) || in_array( 'from_email', $rules, true ) ) {
+			continue;
+		}
+		$label = (string) ( $field['label'] ?? $key );
+		$value = $given[ $key ] ?? '';
+		$mine  = false;
+
+		if ( '' === $value || array() === $value || null === $value ) {
+			$value = get_post_meta( $id, '_' . ltrim( (string) $key, '_' ), true );
+			$mine  = true;
+		}
+
+		// Show option labels, not stored keys, and Yes/No for checkboxes.
+		$options = (array) ( $field['options'] ?? array() );
+		$values  = array();
+		foreach ( (array) $value as $one ) {
+			if ( is_scalar( $one ) && '' !== (string) $one ) {
+				$one      = (string) $one;
+				$values[] = isset( $options[ $one ] ) && is_scalar( $options[ $one ] ) ? (string) $options[ $one ] : $one;
+			}
+		}
+		$text = implode( ', ', $values );
+		if ( in_array( $field['type'] ?? '', array( 'checkbox', 'radio' ), true ) ) {
+			$text = '1' === $text ? 'Yes' : ( '0' === $text ? 'No' : $text );
+		}
+		if ( '' === $text ) {
+			continue;
+		}
+		$text    = wp_strip_all_tags( $text );
+		$lines[] = wp_strip_all_tags( $label ) . ': ' . $text;
+
+		if ( $mine ) {
+			$filled = true;
+			add_shortcode( (string) $key, function ( $atts ) use ( $text ) {
+				$atts = shortcode_atts( array( 'prefix' => '', 'suffix' => '' ), $atts );
+				return wp_kses_post( $atts['prefix'] ) . esc_html( $text ) . wp_kses_post( $atts['suffix'] );
+			} );
+		}
+	}
+
+	if ( $filled ) {
+		$all = implode( "\n", $lines );
+		add_shortcode( 'meta_data', function ( $atts ) use ( $all ) {
+			$atts = shortcode_atts( array( 'prefix' => '', 'suffix' => '' ), $atts );
+			return wp_kses_post( $atts['prefix'] ) . esc_html( $all ) . wp_kses_post( $atts['suffix'] );
+		} );
+	}
+}
