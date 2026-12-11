@@ -1178,3 +1178,101 @@ function oems_pos_fill_email_shortcodes( $data ) {
 		} );
 	}
 }
+
+/* ---------------------------------------------------------------------------
+ * Registrations in wp-admin: Resend confirmation
+ *
+ * Adds a "Resend confirmation" button to each registration's edit screen and
+ * the same link under each row of the Registrations list.
+ * It sends WP Event Manager's registration email again, through the add-on's
+ * own email handler and template, so the ticket is attached the same way as
+ * on the original. It goes to the attendee's email on the registration only,
+ * never the buyer.
+ * Staff who can edit the registration can use it. The link is nonce-checked.
+ * Cancelled and archived registrations cannot be resent.
+ * Each resend is noted on the registration with who sent it and when.
+ * ------------------------------------------------------------------------- */
+
+function oems_pos_resend_url( $id ) {
+	return wp_nonce_url(
+		add_query_arg( array( 'action' => 'oems_pos_resend', 'post' => (int) $id ), admin_url( 'admin-post.php' ) ),
+		'oems_pos_resend_' . (int) $id
+	);
+}
+
+function oems_pos_can_resend( $id ) {
+	return 'event_registration' === get_post_type( $id )
+		&& ! in_array( get_post_status( $id ), array( 'cancelled', 'archived', 'trash' ), true )
+		&& current_user_can( 'edit_post', $id );
+}
+
+add_action( 'add_meta_boxes_event_registration', function () {
+	add_meta_box( 'oems-pos-resend', 'Registration Email', 'oems_pos_resend_box', 'event_registration', 'side', 'default' );
+} );
+
+function oems_pos_resend_box( $post ) {
+	$email = (string) get_post_meta( $post->ID, '_attendee_email', true );
+	if ( ! oems_pos_can_resend( $post->ID ) ) {
+		echo '<p style="margin:0;color:#646970;">This registration cannot be sent a confirmation.</p>';
+		return;
+	}
+	if ( ! is_email( $email ) ) {
+		echo '<p style="margin:0;color:#646970;">Add an attendee email to send the confirmation.</p>';
+		return;
+	}
+	echo '<p style="margin:0 0 10px;">Sends the confirmation and ticket to <strong>' . esc_html( $email ) . '</strong>.</p>';
+	echo '<a class="button" href="' . esc_url( oems_pos_resend_url( $post->ID ) ) . '">Resend confirmation</a>';
+}
+
+add_filter( 'post_row_actions', function ( $actions, $post ) {
+	if ( 'event_registration' === $post->post_type && oems_pos_can_resend( $post->ID ) ) {
+		$actions['oems_pos_resend'] = '<a href="' . esc_url( oems_pos_resend_url( $post->ID ) ) . '">Resend confirmation</a>';
+	}
+	return $actions;
+}, 10, 2 );
+
+add_action( 'admin_post_oems_pos_resend', function () {
+	$id = absint( filter_input( INPUT_GET, 'post' ) );
+	if ( ! $id ) {
+		wp_die( 'Not allowed.' );
+	}
+	check_admin_referer( 'oems_pos_resend_' . $id );
+	if ( ! oems_pos_can_resend( $id ) ) {
+		wp_die( 'Not allowed.' );
+	}
+
+	$email  = (string) get_post_meta( $id, '_attendee_email', true );
+	$result = 'failed';
+	if ( is_email( $email ) ) {
+		$sent = oems_pos_wpem_mail( 'registered', $id, (int) wp_get_post_parent_id( $id ), $email, get_the_title( $id ), oems_pos_registration_email_meta( $id ) );
+		if ( $sent ) {
+			$result = 'sent';
+			update_post_meta( $id, '_registration_email_sent', 1 );
+			$staff = wp_get_current_user();
+			wp_insert_comment( array(
+				'comment_post_ID'  => $id,
+				'comment_author'   => $staff->display_name,
+				'comment_content'  => sprintf( 'Confirmation email resent to %s.', $email ),
+				'comment_type'     => 'event_registration',
+				'comment_approved' => 1,
+				'user_id'          => $staff->ID,
+			) );
+		}
+	}
+
+	$back = wp_get_referer();
+	if ( ! $back ) {
+		$back = admin_url( 'edit.php?post_type=event_registration' );
+	}
+	wp_safe_redirect( add_query_arg( 'oems_resend', $result, remove_query_arg( 'oems_resend', $back ) ) );
+	exit;
+} );
+
+add_action( 'admin_notices', function () {
+	$result = filter_input( INPUT_GET, 'oems_resend' );
+	if ( 'sent' === $result ) {
+		echo '<div class="notice notice-success is-dismissible"><p>Confirmation email sent to the attendee.</p></div>';
+	} elseif ( 'failed' === $result ) {
+		echo '<div class="notice notice-error is-dismissible"><p>The confirmation email was not sent. Check the attendee email and that the Registrations add-on is active.</p></div>';
+	}
+} );
