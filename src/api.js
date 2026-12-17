@@ -181,6 +181,8 @@ export const createPosOrder = (body) => pos('/pos/orders', { method: 'POST', jso
 export const markOrderPaid = (orderId, method) => pos(`/pos/orders/${orderId}/paid`, { method: 'POST', json: { method } });
 export const textOrderAgain = (orderId) => pos(`/pos/orders/${orderId}/text`, { method: 'POST', json: {} });
 export const transferTicket = (body) => pos('/transfers', { method: 'POST', json: body });
+// The registration form fields a transfer asks the new holder for, beyond name, email and phone.
+export const transferFields = () => pos('/transfers/fields').then((data) => data?.fields || []);
 
 // Orders for an event. The site sends them a page at a time; every page is read
 // once so the list can be searched and filtered without another trip.

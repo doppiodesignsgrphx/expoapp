@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { fullName, meta, transferTicket } from '../api.js';
+import { useEffect, useMemo, useState } from 'react';
+import { fullName, meta, transferFields, transferTicket } from '../api.js';
 import { clearCache } from '../cache.js';
 import { usePeople } from '../people.js';
 
@@ -9,6 +9,9 @@ import { usePeople } from '../people.js';
 //   3. confirm
 // The registration keeps its ticket and order. The person on it changes, any
 // check-in is cleared, and the old badge code stops working.
+// The site lists the other registration form fields (agency, mailing address
+// and so on). They are asked for the new holder, so none of the previous
+// holder's details stay on the registration.
 
 const blank = () => ({ first_name: '', last_name: '', email: '', phone: '' });
 const personOf = (a) => ({
@@ -17,6 +20,53 @@ const personOf = (a) => ({
   email: meta(a, '_attendee_email') || '',
   phone: meta(a, '_attendee_phone') || '',
 });
+// A registered attendee's own answers, to prefill the extra fields.
+const extraOf = (a, fields) => {
+  const out = {};
+  fields.forEach((f) => {
+    const v = meta(a, `_${f.key}`);
+    if (v !== '' && v != null) out[f.key] = v;
+  });
+  return out;
+};
+
+function ExtraField({ field, value, onChange }) {
+  const { type, label, required, options } = field;
+  if (type === 'checkbox') {
+    return (
+      <label className="check">
+        <input type="checkbox" checked={value === '1' || value === 1 || value === true} onChange={(e) => onChange(e.target.checked ? '1' : '')} />
+        <span>{label}</span>
+      </label>
+    );
+  }
+  if (type === 'textarea') {
+    return <label>{label}<textarea rows={3} value={value || ''} onChange={(e) => onChange(e.target.value)} required={required} /></label>;
+  }
+  if (/multiselect/.test(type)) {
+    const picked = Array.isArray(value) ? value : value ? [value] : [];
+    return (
+      <label>{label}
+        <select multiple value={picked} onChange={(e) => onChange(Array.from(e.target.selectedOptions, (o) => o.value))} required={required}>
+          {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+        </select>
+      </label>
+    );
+  }
+  if (options.length) {
+    return (
+      <label>{label}
+        <select value={value || ''} onChange={(e) => onChange(e.target.value)} required={required}>
+          {!options.some((o) => o.value === '') && <option value="">Select</option>}
+          {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+        </select>
+      </label>
+    );
+  }
+  const inputType = ['email', 'number', 'url', 'date', 'tel'].includes(type) ? type : 'text';
+  return <label>{label}<input type={inputType} value={value || ''} onChange={(e) => onChange(e.target.value)} required={required} /></label>;
+}
+
 const matches = (rows, text) => {
   const needle = text.trim().toLowerCase();
   if (needle.length < 2) return [];
@@ -33,10 +83,19 @@ export default function Transfers({ refreshKey }) {
   const [mode, setMode] = useState('new'); // new | registered
   const [findTo, setFindTo] = useState('');
   const [to, setTo] = useState(blank);
+  const [fields, setFields] = useState([]); // extra form fields, from the site
+  const [extra, setExtra] = useState({});
   const [sendText, setSendText] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState(null);
+
+  // An older site snippet has no fields route. The transfer still works without them.
+  useEffect(() => {
+    let live = true;
+    transferFields().then((list) => live && setFields(list)).catch(() => {});
+    return () => { live = false; };
+  }, []);
 
   const fromRows = useMemo(() => matches(people, find), [people, find]);
   const toRows = useMemo(() => matches(people, findTo).filter((p) => !from || p.attendee.id !== from.attendee.id), [people, findTo, from]);
@@ -47,7 +106,7 @@ export default function Transfers({ refreshKey }) {
     setBusy(true);
     setError('');
     try {
-      const result = await transferTicket({ registration_id: from.attendee.id, to, send_text: sendText });
+      const result = await transferTicket({ registration_id: from.attendee.id, to: { ...to, fields: extra }, send_text: sendText });
       clearCache();
       setRound((n) => n + 1);
       setDone(result);
@@ -64,6 +123,7 @@ export default function Transfers({ refreshKey }) {
     setFind('');
     setFindTo('');
     setTo(blank());
+    setExtra({});
     setMode('new');
     setError('');
   }
@@ -77,6 +137,13 @@ export default function Transfers({ refreshKey }) {
           <dl>
             <dt>New badge code</dt><dd>{done.badge_code || 'Unchanged'}</dd>
             <dt>Text to new holder</dt><dd>{done.text_sent ? 'Sent' : 'Not sent'}</dd>
+            {done.emails && (
+              <>
+                <dt>Email to previous holder</dt><dd>{done.emails.previous_holder ? 'Sent' : 'Not sent'}</dd>
+                <dt>Email to new holder</dt><dd>{done.emails.new_holder ? 'Sent' : 'Not sent'}</dd>
+                <dt>Email to admin</dt><dd>{done.emails.admin ? 'Sent' : 'Not sent'}</dd>
+              </>
+            )}
           </dl>
           <p className="hint">The previous badge and check-in no longer count. Print a new badge from Check-in or the attendee page.</p>
           <div className="row"><button className="btn" onClick={reset}>Another transfer</button></div>
@@ -129,7 +196,7 @@ export default function Transfers({ refreshKey }) {
             <ul className="pick-list">
               {toRows.map((p) => (
                 <li key={`${p.event.id}-${p.attendee.id}`}>
-                  <button type="button" onClick={() => { setTo(personOf(p.attendee)); setFindTo(''); }}><strong>{fullName(p.attendee)}</strong><span>{meta(p.attendee, '_attendee_email')} · {p.event.name}</span></button>
+                  <button type="button" onClick={() => { setTo(personOf(p.attendee)); setExtra(extraOf(p.attendee, fields)); setFindTo(''); }}><strong>{fullName(p.attendee)}</strong><span>{meta(p.attendee, '_attendee_email')} · {p.event.name}</span></button>
                 </li>
               ))}
             </ul>
@@ -140,6 +207,9 @@ export default function Transfers({ refreshKey }) {
           <label>Last name<input value={to.last_name} onChange={(e) => setTo({ ...to, last_name: e.target.value })} required /></label>
           <label>Email<input type="email" value={to.email} onChange={(e) => setTo({ ...to, email: e.target.value })} required /></label>
           <label>Mobile phone<input type="tel" value={to.phone} onChange={(e) => setTo({ ...to, phone: e.target.value })} /></label>
+          {fields.map((f) => (
+            <ExtraField key={f.key} field={f} value={extra[f.key]} onChange={(v) => setExtra({ ...extra, [f.key]: v })} />
+          ))}
         </div>
         <label className="check">
           <input type="checkbox" checked={sendText} onChange={(e) => setSendText(e.target.checked)} />
