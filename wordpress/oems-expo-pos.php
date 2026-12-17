@@ -23,6 +23,10 @@
  * Staff routes need the same sign-in token the app already uses. The customer
  * routes need the order's own key, which only the person holding the link has.
  *
+ * Transfer emails use the same look as the registration confirmation: the OEMS
+ * logo, a centered heading, a details table and the navy Questions box. The logo
+ * path changes with the oems_expo_email_logo filter.
+ *
  * Needs: WooCommerce, WP Event Manager, the Registrations and Sell Tickets
  * add-ons, and the REST API add-on. Texts use the SMS Notifications add-on.
  */
@@ -739,27 +743,72 @@ function oems_pos_transfer_admin_emails() {
 	return (array) apply_filters( 'oems_expo_transfer_admin_emails', array( 'ncexpo@dhhs.nc.gov', 'janee.johnson@dhhs.nc.gov' ) );
 }
 
-/** One branded HTML email. $rows is label => value. Returns true when WordPress accepted it. */
-function oems_pos_mail( $to, $subject, $heading, $intro, array $rows, $outro = '' ) {
+/**
+ * The logo at the top of the branded emails. Email programs need a full address,
+ * so a path from the media library is turned into one.
+ * Change with the oems_expo_email_logo filter.
+ */
+function oems_pos_email_logo() {
+	$logo = (string) apply_filters( 'oems_expo_email_logo', '/wp-content/uploads/2026/05/FC-OEMS-logo.png' );
+	return preg_match( '#^https?://#i', $logo ) ? $logo : home_url( $logo );
+}
+
+/**
+ * One branded HTML email, in the same look as the registration confirmation.
+ * $rows is label => value; empty values are left out. $section titles the rows.
+ * Returns true when WordPress accepted it.
+ */
+function oems_pos_mail( $to, $subject, $heading, $intro, array $rows, $outro = '', $section = 'Details' ) {
+	$navy  = '#1c4177';
+	$h2    = 'margin:0 0 14px;padding-bottom:8px;border-bottom:2px solid ' . $navy . ';font-size:14px;font-weight:bold;letter-spacing:.06em;text-transform:uppercase;color:' . $navy . ';';
 	$table = '';
+	$first = true;
 	foreach ( $rows as $label => $value ) {
 		if ( '' === (string) $value ) {
 			continue;
 		}
-		$table .= '<tr><td width="38%" valign="top" style="padding:7px 12px 7px 0;color:#6b7686;border-top:1px solid #e6eaf0;">' . esc_html( $label ) . '</td>'
-			. '<td valign="top" style="padding:7px 0;font-weight:600;border-top:1px solid #e6eaf0;">' . esc_html( $value ) . '</td></tr>';
+		$line   = $first ? '' : 'border-top:1px solid #e6eaf0;';
+		$first  = false;
+		$table .= '<tr><td width="38%" valign="top" style="padding:7px 12px 7px 0;color:#6b7686;' . $line . '">' . esc_html( $label ) . '</td>'
+			. '<td valign="top" style="padding:7px 0;font-weight:600;' . $line . '">' . esc_html( $value ) . '</td></tr>';
 	}
-	$html = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f3f5f8;"><tr><td align="center" style="padding:24px 12px;">'
-		. '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;font-family:Inter,Arial,Helvetica,sans-serif;color:#1f2933;">'
-		. '<tr><td style="background:#1c4177;padding:26px 32px;border-bottom:6px solid #fcd515;">'
-		. '<p style="margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#fcd515;">NC EMS Expo</p>'
-		. '<h1 style="margin:0;font-size:22px;line-height:1.3;color:#ffffff;">' . esc_html( $heading ) . '</h1></td></tr>'
-		. '<tr><td style="padding:26px 32px;font-size:15px;line-height:1.6;">'
-		. '<p style="margin:0 0 16px;">' . esc_html( $intro ) . '</p>'
-		. '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:15px;line-height:1.5;">' . $table . '</table>'
-		. ( '' !== $outro ? '<p style="margin:18px 0 0;">' . esc_html( $outro ) . '</p>' : '' )
-		. '<p style="margin:18px 0 0;font-size:13px;color:#6b7686;">Questions? Contact ncexpo@dhhs.nc.gov.</p>'
-		. '</td></tr></table></td></tr></table>';
+
+	$html = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f3f5f8;margin:0;padding:0;"><tr><td align="center" style="padding:24px 12px;">'
+		. '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border-collapse:collapse;font-family:Inter,Arial,Helvetica,sans-serif;color:#1f2933;">'
+
+		// Logo
+		. '<tr><td align="center" style="padding:28px 32px 20px;">'
+		. '<img src="' . esc_url( oems_pos_email_logo() ) . '" alt="NC Office of Emergency Medical Services" width="240" style="display:block;width:240px;max-width:100%;height:auto;border:0;" />'
+		. '</td></tr>'
+
+		// Heading and intro
+		. '<tr><td style="padding:32px 32px 28px;">'
+		. '<p style="margin:0 0 8px;text-align:center;color:' . $navy . ';font-weight:600;">2027 NC EMS Expo</p>'
+		. '<h1 style="margin:0 0 12px;text-align:center;font-size:26px;line-height:1.25;font-weight:bold;color:' . $navy . ';">' . esc_html( $heading ) . '</h1>'
+		. '<p style="margin:0;text-align:center;font-size:15px;line-height:1.6;color:' . $navy . ';">' . esc_html( $intro ) . '</p>'
+		. '</td></tr>'
+
+		// Details
+		. ( '' !== $table
+			? '<tr><td style="padding:28px 32px 8px;"><h2 style="' . $h2 . '">' . esc_html( $section ) . '</h2>'
+				. '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:15px;line-height:1.5;">' . $table . '</table></td></tr>'
+			: '' )
+
+		// Closing line
+		. ( '' !== $outro
+			? '<tr><td style="padding:20px 32px 0;font-size:15px;line-height:1.6;">' . esc_html( $outro ) . '</td></tr>'
+			: '' )
+
+		// Questions box and footer
+		. '<tr><td style="padding:28px 32px;">'
+		. '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:' . $navy . ';"><tr>'
+		. '<td style="padding:18px 20px;font-size:14px;line-height:1.6;color:#ffffff;"><strong style="color:#ffffff;">Questions?</strong> Contact our EXPO team at '
+		. '<a href="mailto:ncexpo@dhhs.nc.gov" style="color:#ffffff;font-weight:600;text-decoration:underline;">ncexpo@dhhs.nc.gov</a>.</td>'
+		. '</tr></table>'
+		. '<p style="margin:16px 0 0;font-size:12px;line-height:1.6;color:#8a94a3;text-align:center;">NC Department of Health and Human Services, Office of Emergency Medical Services<br />2707 Mail Service Center, Raleigh, NC 27699</p>'
+		. '</td></tr>'
+
+		. '</table></td></tr></table>';
 
 	return (bool) wp_mail( $to, $subject, $html, array( 'Content-Type: text/html; charset=UTF-8' ) );
 }
@@ -853,7 +902,8 @@ function oems_pos_transfer_emails( $id, $from, $from_email, array $from_meta, ar
 			'Your registration has been cancelled',
 			sprintf( 'Hello %s, your ticket for %s has been transferred to another attendee, so your registration is cancelled. Your previous badge and ticket no longer work.', $from, $event ),
 			array( 'Event' => $event, 'Ticket' => $ticket ),
-			'If you did not expect this, contact the registration team.'
+			'If you did not expect this, contact the registration team.',
+			'Cancelled Registration'
 		);
 	}
 
@@ -868,7 +918,8 @@ function oems_pos_transfer_emails( $id, $from, $from_email, array $from_meta, ar
 		'You are registered',
 		sprintf( 'Hello %s, a ticket for %s has been transferred to you and your registration is confirmed.', $to['first_name'], $event ),
 		array( 'Name' => $to_name, 'Event' => $event, 'Ticket' => $ticket ),
-		'Bring a photo ID to registration to pick up your badge.'
+		'Bring a photo ID to registration to pick up your badge.',
+		'Attendee & Ticket Summary'
 	);
 
 	// 3. Admin confirmation.
@@ -888,7 +939,9 @@ function oems_pos_transfer_emails( $id, $from, $from_email, array $from_meta, ar
 				'Registration' => '#' . $id,
 				'Staff member' => $staff->display_name . ' (' . $staff->user_login . ')',
 				'When'         => wp_date( 'M j, Y g:i a' ),
-			)
+			),
+			'',
+			'Transfer Details'
 		);
 	}
 
